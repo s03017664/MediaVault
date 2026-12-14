@@ -110,6 +110,53 @@ object DownloadEngine {
 
     fun isSupportedMediaUrl(text: String): Boolean = extractUrls(text).isNotEmpty()
 
+    /**
+     * 將 Threads /share/... 短網址解析為標準貼文網址（/@user/post/...），方便 yt-dlp 辨識
+     */
+    suspend fun resolveThreadsShareUrl(context: Context, rawUrl: String): String = withContext(Dispatchers.IO) {
+        val lower = rawUrl.lowercase()
+        val isThreadsShare = ("threads.net/share/" in lower || "threads.com/share/" in lower)
+        if (!isThreadsShare) return@withContext rawUrl
+
+        val cookieHeader = HistoryRepository.getCookieHeaderString(context)
+        runCatching {
+            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 10000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                if (!cookieHeader.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookieHeader)
+                }
+            }
+            conn.connect()
+            val finalUrl = conn.url?.toString().orEmpty()
+            if (finalUrl.startsWith("http") && "/share/" !in finalUrl.lowercase()) {
+                return@runCatching finalUrl
+            }
+
+            // 若未直接跳轉至 /post/，嘗試從 HTML canonical / og:url / 文字提取標準貼文連結
+            val body = runCatching {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            }.getOrDefault("")
+            if (body.isNotBlank()) {
+                val doc = Jsoup.parse(body, finalUrl.ifBlank { rawUrl })
+                val canonical = doc.select("link[rel=canonical], meta[property=og:url]")
+                    .mapNotNull { it.attr("href").ifBlank { it.attr("content") }.takeIf { u -> u.isNotBlank() } }
+                    .firstOrNull { u -> "/post/" in u }
+                if (!canonical.isNullOrBlank()) {
+                    return@runCatching if (canonical.startsWith("http")) canonical else "https://www.threads.com${if (canonical.startsWith("/")) "" else "/"}$canonical"
+                }
+
+                val postMatch = Regex("""https?://(?:www\.)?threads\.(?:net|com)/@[^/"'\s<>]+/post/[^/"'\s<>?#]+""").find(body)
+                if (postMatch != null) {
+                    return@runCatching postMatch.value
+                }
+            }
+            rawUrl
+        }.getOrDefault(rawUrl)
+    }
+
     fun extractUrls(rawText: String): List<String> {
         val regex = Regex("""https?://[^\s一-龥"'<>]+""")
         return regex.findAll(rawText).map { it.value.trimEnd('.', ',', ')', ']') }.distinct().toList()
@@ -410,7 +457,8 @@ object DownloadEngine {
             val queueList = urls.map { QueueTaskItem(it, detectPlatform(it), QueueItemStatus.PENDING) }.toMutableList()
             onQueueUpdate(queueList.toList())
 
-            urls.forEachIndexed { index, url ->
+            urls.forEachIndexed { index, rawUrl ->
+                val url = resolveThreadsShareUrl(context, rawUrl)
                 val platform = detectPlatform(url)
                 val platformDir = File(baseDir, platform)
                 if (!platformDir.exists()) platformDir.mkdirs()
@@ -453,8 +501,13 @@ object DownloadEngine {
                 }
 
                 var errorDetail = ""
+                val fullTraceLines = mutableListOf<String>()
                 try {
                     YoutubeDL.getInstance().execute(request) { progress, _, line ->
+                        if (line.isNotBlank()) {
+                            fullTraceLines.add(line)
+                            if (fullTraceLines.size > 40) fullTraceLines.removeAt(0)
+                        }
                         val pct = if (progress >= 0f) progress else 0f
                         val shortLine = line.takeLast(50)
                         queueList[index] = queueList[index].copy(progress = (pct / 100f).coerceIn(0f, 1f), detail = shortLine)
@@ -463,6 +516,8 @@ object DownloadEngine {
                     }
                 } catch (e: Exception) {
                     errorDetail = e.message ?: "解析失敗"
+                    val traceReport = "[$platform] URL: $url\n錯誤訊息: $errorDetail\n--- 引擎日誌 ---\n${fullTraceLines.joinToString("\n")}"
+                    HistoryRepository.setLastErrorLog(context, traceReport)
                 }
 
                 val afterFiles = platformDir.listFiles()?.filter { it.absolutePath !in beforeFiles } ?: emptyList()

@@ -11,7 +11,14 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Size
+import android.annotation.SuppressLint
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -23,6 +30,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -622,6 +630,137 @@ fun PdfAlbumConverterPane(
     }
 }
 
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun SocialWebViewLoginDialog(
+    platform: HistoryRepository.SocialLoginPlatform,
+    onDismiss: () -> Unit,
+    onLoginSaved: () -> Unit
+) {
+    val context = LocalContext.current
+    var currentPageUrl by remember { mutableStateOf(platform.loginUrl) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.96f)
+                .fillMaxHeight(0.9f),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 4.dp
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "${platform.displayName} 帳號登入管理",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "登入完成後按右上角「完成並儲存」，Cookie 僅存於本機",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = {
+                                val cm = CookieManager.getInstance()
+                                cm.flush()
+                                val cookieMap = mutableMapOf<String, String>()
+                                val targets = (platform.domains + listOf(currentPageUrl)).distinct()
+                                targets.forEach { d ->
+                                    val queryUrl = if (d.startsWith("http")) d else "https://${d.removePrefix(".")}"
+                                    val cStr = cm.getCookie(queryUrl).orEmpty()
+                                    if (cStr.isNotBlank()) {
+                                        val hostKey = if (d.startsWith("http")) {
+                                            android.net.Uri.parse(d).host ?: platform.domains.first()
+                                        } else d
+                                        cookieMap[hostKey] = cStr
+                                    }
+                                }
+                                if (cookieMap.isNotEmpty()) {
+                                    HistoryRepository.savePlatformWebViewCookies(context, platform, cookieMap)
+                                    Toast.makeText(context, "✅ 已儲存 ${platform.displayName} 本機登入狀態", Toast.LENGTH_SHORT).show()
+                                    onLoginSaved()
+                                } else {
+                                    Toast.makeText(context, "尚未偵測到登入 Cookie，請先完成帳號登入", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("完成並儲存")
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "關閉")
+                        }
+                    }
+                }
+
+                if (isLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                AndroidView(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            cm.setAcceptThirdPartyCookies(this, true)
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            settings.userAgentString =
+                                "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val next = request?.url?.toString().orEmpty()
+                                    if (next.startsWith("http://") || next.startsWith("https://")) {
+                                        currentPageUrl = next
+                                        return false
+                                    }
+                                    return true
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    isLoading = false
+                                    if (!url.isNullOrBlank()) currentPageUrl = url
+                                    CookieManager.getInstance().flush()
+                                }
+                            }
+                            webChromeClient = WebChromeClient()
+                            loadUrl(platform.loginUrl)
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MediaVaultScreen(
@@ -645,12 +784,16 @@ fun MediaVaultScreen(
     var wifiOnly by remember { mutableStateOf(HistoryRepository.isWifiOnly(context)) }
     var downloadSubtitles by remember { mutableStateOf(HistoryRepository.isDownloadSubtitles(context)) }
     var customFolderName by remember { mutableStateOf(HistoryRepository.getCustomFolderName(context)) }
-    var hasCookies by remember { mutableStateOf(HistoryRepository.getCookiesFileIfExists(context) != null) }
+    var hasCookies by remember { mutableStateOf(HistoryRepository.hasManualCookies(context)) }
+    var clearUrlOnSuccess by remember { mutableStateOf(HistoryRepository.isClearUrlOnSuccess(context)) }
+    var activeLoginPlatform by remember { mutableStateOf<HistoryRepository.SocialLoginPlatform?>(null) }
+    var loginRefreshTick by remember { mutableIntStateOf(0) }
+    var errorDetailDialogText by remember { mutableStateOf<String?>(null) }
 
     var isDownloading by remember { mutableStateOf(false) }
     var isScanningImages by remember { mutableStateOf(false) }
     var progressValue by remember { mutableFloatStateOf(0f) }
-    var statusMessage by remember { mutableStateOf("v1.6.0：多平台下載・防重複記憶・縮圖勾選・單一 PDF 合併（自動刪圖）") }
+    var statusMessage by remember { mutableStateOf("v1.7.0：內置全社交平台帳號登入・防重複記憶・縮圖勾選・單一 PDF 合併") }
     var historyList by remember { mutableStateOf(HistoryRepository.loadHistory(context)) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedPlatformFilter by remember { mutableStateOf("全部") }
@@ -704,6 +847,9 @@ fun MediaVaultScreen(
                     historyList = updated
                     HistoryRepository.saveHistory(context, updated)
                     val okCount = newRecords.count { it.isSuccess }
+                    if (okCount > 0 && okCount == newRecords.size && clearUrlOnSuccess) {
+                        urlInput = ""
+                    }
                     statusMessage = "✅ 完成！成功儲存 $okCount 個項目（Downloads/$customFolderName）"
                 }.onFailure { err ->
                     statusMessage = "❌ 下載中止：${err.message}"
@@ -886,13 +1032,58 @@ fun MediaVaultScreen(
         )
     }
 
+    activeLoginPlatform?.let { targetPlatform ->
+        SocialWebViewLoginDialog(
+            platform = targetPlatform,
+            onDismiss = { activeLoginPlatform = null },
+            onLoginSaved = {
+                loginRefreshTick++
+                activeLoginPlatform = null
+            }
+        )
+    }
+
+    errorDetailDialogText?.let { errLog ->
+        AlertDialog(
+            onDismissRequest = { errorDetailDialogText = null },
+            title = { Text("下載引擎錯誤詳情") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        errLog.ifBlank { "暫無錯誤紀錄；若私人貼文下載失敗，請先於設定登入對應社交平台帳號。" },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("error_log", errLog))
+                    Toast.makeText(context, "已複製錯誤詳情", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("複製日誌")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { errorDetailDialogText = null }) {
+                    Text("關閉")
+                }
+            }
+        )
+    }
+
     if (showSettingsDialog) {
         var folderInput by remember { mutableStateOf(customFolderName) }
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
             title = { Text("進階設定與空間管理") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 460.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     OutlinedTextField(
                         value = folderInput,
                         onValueChange = { folderInput = it },
@@ -951,7 +1142,90 @@ fun MediaVaultScreen(
 
                     HorizontalDivider()
 
-                    Text("帳號 Cookies（選填・支援 DMM／私人貼文）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("下載成功後清空網址", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text("完整下載成功才清空；失敗時保留連結方便重試", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = clearUrlOnSuccess,
+                            onCheckedChange = {
+                                clearUrlOnSuccess = it
+                                HistoryRepository.setClearUrlOnSuccess(context, it)
+                            }
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Text("內置社交平台帳號登入（免匯出 Cookies）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        "登入狀態僅存於本機，自動套用至私人貼文影片、縮圖勾選與單一 PDF 轉換。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    key(loginRefreshTick) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HistoryRepository.SocialLoginPlatform.entries.forEach { sp ->
+                                val loggedIn = HistoryRepository.hasPlatformLogin(context, sp)
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "${sp.displayName}：${if (loggedIn) "✅ 已有本機登入狀態" else "未登入（僅限公開內容）"}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            FilledTonalButton(
+                                                onClick = { activeLoginPlatform = sp },
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text("${sp.displayName} 登入管理", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            if (loggedIn) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        CookieManager.getInstance().removeAllCookies(null)
+                                                        CookieManager.getInstance().flush()
+                                                        HistoryRepository.clearPlatformLogin(context, sp)
+                                                        loginRefreshTick++
+                                                        Toast.makeText(context, "已清除 ${sp.displayName} 登入狀態", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                ) {
+                                                    Text("清除")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    OutlinedButton(
+                        onClick = { errorDetailDialogText = HistoryRepository.getLastErrorLog(context) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("查看最近一次錯誤詳情")
+                    }
+
+                    Text("進階：手動匯入 Cookies.txt（如 DMM 等其他網站）", style = MaterialTheme.typography.labelMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(onClick = { cookiesLauncher.launch(arrayOf("text/plain", "*/*")) }) {
                             Text(if (hasCookies) "更換 Cookies.txt" else "匯入 Cookies.txt")
@@ -1469,7 +1743,7 @@ fun MediaVaultScreen(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.6.0",
+                                text = "v1.7.0",
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer

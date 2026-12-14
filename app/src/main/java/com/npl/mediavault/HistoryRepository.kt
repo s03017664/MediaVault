@@ -94,8 +94,161 @@ object HistoryRepository {
             .edit().putString("custom_folder_name", clean).apply()
     }
 
+    private const val WEBVIEW_COOKIES_JSON = "webview_platform_cookies.json"
+    private const val MANUAL_COOKIES_FILE = "manual_user_cookies.txt"
+
+    enum class SocialLoginPlatform(
+        val id: String,
+        val displayName: String,
+        val loginUrl: String,
+        val domains: List<String>
+    ) {
+        INSTAGRAM(
+            id = "instagram",
+            displayName = "Instagram",
+            loginUrl = "https://www.instagram.com/accounts/login/",
+            domains = listOf(".instagram.com", "www.instagram.com", "i.instagram.com")
+        ),
+        FACEBOOK(
+            id = "facebook",
+            displayName = "Facebook",
+            loginUrl = "https://m.facebook.com/login.php",
+            domains = listOf(".facebook.com", "www.facebook.com", "m.facebook.com", "mbasic.facebook.com")
+        ),
+        THREADS(
+            id = "threads",
+            displayName = "Threads",
+            loginUrl = "https://www.threads.com/login",
+            domains = listOf(".threads.com", "www.threads.com", ".threads.net", "www.threads.net", ".instagram.com")
+        ),
+        X_TWITTER(
+            id = "x_twitter",
+            displayName = "X (Twitter)",
+            loginUrl = "https://x.com/i/flow/login",
+            domains = listOf(".x.com", "x.com", ".twitter.com", "twitter.com")
+        ),
+        TIKTOK(
+            id = "tiktok",
+            displayName = "TikTok",
+            loginUrl = "https://www.tiktok.com/login",
+            domains = listOf(".tiktok.com", "www.tiktok.com", "m.tiktok.com")
+        ),
+        XIAOHONGSHU(
+            id = "xiaohongshu",
+            displayName = "小紅書",
+            loginUrl = "https://www.xiaohongshu.com",
+            domains = listOf(".xiaohongshu.com", "www.xiaohongshu.com")
+        ),
+        BILIBILI(
+            id = "bilibili",
+            displayName = "Bilibili",
+            loginUrl = "https://passport.bilibili.com/login",
+            domains = listOf(".bilibili.com", "www.bilibili.com", "m.bilibili.com")
+        )
+    }
+
+    fun isClearUrlOnSuccess(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean("clear_url_on_success", true)
+
+    fun setClearUrlOnSuccess(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean("clear_url_on_success", enabled).apply()
+    }
+
+    fun getLastErrorLog(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("last_error_log", "") ?: ""
+
+    fun setLastErrorLog(context: Context, logText: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString("last_error_log", logText).apply()
+    }
+
+    fun hasPlatformLogin(context: Context, platform: SocialLoginPlatform): Boolean {
+        val f = File(context.filesDir, WEBVIEW_COOKIES_JSON)
+        if (!f.exists()) return false
+        return runCatching {
+            val root = JSONObject(f.readText())
+            root.optString(platform.id, "").isNotBlank()
+        }.getOrDefault(false)
+    }
+
+    fun savePlatformWebViewCookies(context: Context, platform: SocialLoginPlatform, rawCookieMap: Map<String, String>) {
+        val f = File(context.filesDir, WEBVIEW_COOKIES_JSON)
+        val root = runCatching {
+            if (f.exists()) JSONObject(f.readText()) else JSONObject()
+        }.getOrDefault(JSONObject())
+
+        val sb = StringBuilder()
+        val expiry = (System.currentTimeMillis() / 1000L) + 365L * 24 * 3600
+        rawCookieMap.forEach { (domain, cookieHeader) ->
+            val cleanDomain = if (domain.startsWith(".")) domain else ".$domain"
+            cookieHeader.split(";").forEach { pair ->
+                val idx = pair.indexOf('=')
+                if (idx > 0) {
+                    val name = pair.substring(0, idx).trim()
+                    val value = pair.substring(idx + 1).trim()
+                    if (name.isNotEmpty() && value.isNotEmpty()) {
+                        sb.append("$cleanDomain\tTRUE\t/\tTRUE\t$expiry\t$name\t$value\n")
+                    }
+                }
+            }
+        }
+        val netscapeBlock = sb.toString()
+        if (netscapeBlock.isNotBlank()) {
+            root.put(platform.id, netscapeBlock)
+            f.writeText(root.toString(2))
+            rebuildMergedCookiesFile(context)
+        }
+    }
+
+    fun clearPlatformLogin(context: Context, platform: SocialLoginPlatform) {
+        val f = File(context.filesDir, WEBVIEW_COOKIES_JSON)
+        if (f.exists()) {
+            runCatching {
+                val root = JSONObject(f.readText())
+                root.remove(platform.id)
+                f.writeText(root.toString(2))
+            }
+        }
+        rebuildMergedCookiesFile(context)
+    }
+
+    private fun rebuildMergedCookiesFile(context: Context) {
+        val out = File(context.filesDir, COOKIES_FILE)
+        val sb = StringBuilder("# Netscape HTTP Cookie File\n# Generated by MediaVault v1.7.0\n\n")
+        var hasAny = false
+
+        val manual = File(context.filesDir, MANUAL_COOKIES_FILE)
+        if (manual.exists() && manual.length() > 10) {
+            sb.append(manual.readText()).append("\n")
+            hasAny = true
+        }
+
+        val webJson = File(context.filesDir, WEBVIEW_COOKIES_JSON)
+        if (webJson.exists()) {
+            runCatching {
+                val root = JSONObject(webJson.readText())
+                root.keys().forEach { key ->
+                    val block = root.optString(key, "")
+                    if (block.isNotBlank()) {
+                        sb.append(block).append("\n")
+                        hasAny = true
+                    }
+                }
+            }
+        }
+
+        if (hasAny) {
+            out.writeText(sb.toString())
+        } else if (out.exists()) {
+            out.delete()
+        }
+    }
+
     fun saveCookiesContent(context: Context, content: String) {
-        File(context.filesDir, COOKIES_FILE).writeText(content)
+        File(context.filesDir, MANUAL_COOKIES_FILE).writeText(content)
+        rebuildMergedCookiesFile(context)
     }
 
     /**
@@ -124,9 +277,15 @@ object HistoryRepository {
         return if (f.exists() && f.length() > 10) f else null
     }
 
+    fun hasManualCookies(context: Context): Boolean {
+        val f = File(context.filesDir, MANUAL_COOKIES_FILE)
+        return f.exists() && f.length() > 10
+    }
+
     fun clearCookies(context: Context) {
-        val f = File(context.filesDir, COOKIES_FILE)
-        if (f.exists()) f.delete()
+        val manual = File(context.filesDir, MANUAL_COOKIES_FILE)
+        if (manual.exists()) manual.delete()
+        rebuildMergedCookiesFile(context)
     }
 
     fun loadDownloadedLedger(context: Context): Map<String, JSONObject> {
