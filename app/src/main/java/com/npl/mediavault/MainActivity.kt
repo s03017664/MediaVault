@@ -851,8 +851,7 @@ fun MediaVaultScreen(
                     Button(onClick = {
                         val toRun = dupInfo.newUrls
                         duplicateDialogInfo = null
-                        triggerVideoOrPostDownload(toRun.joinToString("
-"), bypassDuplicateCheck = true)
+                        triggerVideoOrPostDownload(toRun.joinToString("\n"), bypassDuplicateCheck = true)
                     }) {
                         Text("只下載新連結 (${dupInfo.newUrls.size})")
                     }
@@ -878,8 +877,7 @@ fun MediaVaultScreen(
                     TextButton(onClick = {
                         val allUrls = (dupInfo.newUrls + dupInfo.duplicateItems.map { it.first })
                         duplicateDialogInfo = null
-                        triggerVideoOrPostDownload(allUrls.joinToString("
-"), bypassDuplicateCheck = true)
+                        triggerVideoOrPostDownload(allUrls.joinToString("\n"), bypassDuplicateCheck = true)
                     }) {
                         Text("仍然強制再下載")
                     }
