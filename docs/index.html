@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MediaVault 輕量版 v1.6.0</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #1d4ed8;
+      --border: #e2e8f0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: #131c31;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --primary: #60a5fa;
+        --border: #1e293b;
+      }
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+    .container { max-width: 980px; margin: 0 auto; display: grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 820px) { .container { grid-template-columns: 1.1fr 0.9fr; } }
+    .header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; background: var(--card); padding: 14px 18px; border-radius: 16px; border: 1px solid var(--border); }
+    .badge { background: var(--primary); color: #fff; font-size: 12px; padding: 3px 8px; border-radius: 999px; margin-left: 8px; }
+    .card { background: var(--card); padding: 16px; border-radius: 16px; border: 1px solid var(--border); }
+    textarea, input { width: 100%; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg); color: var(--text); margin-top: 8px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    button { padding: 9px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; font-weight: 600; }
+    button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .item { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); margin-top: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .url-text { font-size: 13px; word-break: break-all; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <strong>MediaVault 輕量網頁版</strong><span class="badge">v1.6.0</span>
+        <div class="hint" style="margin-top:4px;">適合 iPad 與電腦瀏覽器整理連結、檢視及匯入／匯出 JSON 紀錄</div>
+      </div>
+      <div class="row" style="margin-top:0;">
+        <button onclick="exportJson()">匯出 JSON</button>
+        <button onclick="document.getElementById('importFile').click()">匯入 JSON</button>
+        <input id="importFile" type="file" accept="application/json" style="display:none" onchange="importJson(event)" />
+      </div>
+    </div>
+
+    <div class="card">
+      <strong>貼上網址或對話內容</strong>
+      <textarea id="rawInput" rows="5" placeholder="貼上 Threads、TikTok、MixChannel、IG、FB、YT 或相簿／漫畫連結..."></textarea>
+      <div class="row">
+        <button onclick="pasteClip()">貼上</button>
+        <button onclick="clearBox()">清除</button>
+        <button class="primary" onclick="extractAndSave()">擷取並加入清單</button>
+      </div>
+      <div id="statusMsg" class="hint">已就緒：可一次貼入多條連結，自動去重並儲存於本機瀏覽器。</div>
+    </div>
+
+    <div class="card">
+      <strong>已儲存連結清單 (<span id="countSpan">0</span>)</strong>
+      <input id="searchBox" placeholder="搜尋已儲存連結..." oninput="renderList()" />
+      <div id="listArea"></div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "mediavault_web_links_v160";
+    let items = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+
+    function save() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+      renderList();
+    }
+
+    async function pasteClip() {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          document.getElementById("rawInput").value = txt;
+          document.getElementById("statusMsg").textContent = "已從剪貼簿貼上內容";
+        }
+      } catch {
+        document.getElementById("statusMsg").textContent = "請直接在輸入框長按或按 Ctrl+V 貼上";
+      }
+    }
+
+    function clearBox() {
+      document.getElementById("rawInput").value = "";
+      document.getElementById("statusMsg").textContent = "已清除輸入框";
+    }
+
+    function extractAndSave() {
+      const raw = document.getElementById("rawInput").value;
+      const matches = raw.match(/https?:\/\/[^\s"'<>]+/g) || [];
+      const cleanUrls = [...new Set(matches.map(u => u.replace(/[.,)\]]+$/, "")))];
+      if (!cleanUrls.length) {
+        document.getElementById("statusMsg").textContent = "未搵到有效 http/https 網址";
+        return;
+      }
+      let added = 0;
+      let dup = 0;
+      cleanUrls.forEach(u => {
+        if (items.some(x => x.url === u)) {
+          dup++;
+        } else {
+          items.unshift({ id: Date.now() + "_" + Math.random().toString(36).slice(2, 7), url: u, time: new Date().toLocaleString() });
+          added++;
+        }
+      });
+      save();
+      document.getElementById("statusMsg").textContent = `新增 ${added} 條連結${dup ? `（已跳過 ${dup} 條重複連結）` : ""}`;
+    }
+
+    function copyUrl(u) {
+      navigator.clipboard?.writeText(u);
+      document.getElementById("statusMsg").textContent = "已複製連結：" + u;
+    }
+
+    function removeItem(id) {
+      items = items.filter(x => x.id !== id);
+      save();
+    }
+
+    function exportJson() {
+      const blob = new Blob([JSON.stringify(items, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "MediaVault_Web_v1.6.0_Backup.json";
+      a.click();
+    }
+
+    function importJson(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(reader.result);
+          if (Array.isArray(parsed)) {
+            items = parsed;
+            save();
+            document.getElementById("statusMsg").textContent = `已匯入 ${parsed.length} 條紀錄`;
+          }
+        } catch {
+          document.getElementById("statusMsg").textContent = "JSON 格式無效";
+        }
+      };
+      reader.readAsText(file);
+    }
+
+    function renderList() {
+      const q = (document.getElementById("searchBox").value || "").toLowerCase();
+      const filtered = items.filter(x => x.url.toLowerCase().includes(q));
+      document.getElementById("countSpan").textContent = items.length;
+      const area = document.getElementById("listArea");
+      area.innerHTML = filtered.map(x => `
+        <div class="item">
+          <div>
+            <div class="url-text">${x.url}</div>
+            <div class="hint" style="margin-top:2px;">${x.time}</div>
+          </div>
+          <div class="row" style="margin-top:0;">
+            <button onclick="copyUrl('${encodeURIComponent(x.url).replace(/'/g, "%27")}')">複製</button>
+            <button onclick="removeItem('${x.id}')">刪除</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    renderList();
+  </script>
+</body>
+</html>
