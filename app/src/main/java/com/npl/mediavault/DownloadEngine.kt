@@ -111,49 +111,85 @@ object DownloadEngine {
     fun isSupportedMediaUrl(text: String): Boolean = extractUrls(text).isNotEmpty()
 
     /**
-     * 將 Threads /share/... 短網址解析為標準貼文網址（/@user/post/...），方便 yt-dlp 辨識
+     * 將 Threads (/share/)、Facebook (/share/、fb.watch) 等分享短網址解析為標準貼文／影片網址，方便 yt-dlp 辨識
      */
-    suspend fun resolveThreadsShareUrl(context: Context, rawUrl: String): String = withContext(Dispatchers.IO) {
+    suspend fun resolveShareShortUrl(context: Context, rawUrl: String): String = withContext(Dispatchers.IO) {
         val lower = rawUrl.lowercase()
-        val isThreadsShare = ("threads.net/share/" in lower || "threads.com/share/" in lower)
-        if (!isThreadsShare) return@withContext rawUrl
+        val isShortShare = (
+            "threads.net/share/" in lower ||
+            "threads.com/share/" in lower ||
+            "facebook.com/share/" in lower ||
+            "fb.watch/" in lower ||
+            "vm.tiktok.com/" in lower ||
+            "vt.tiktok.com/" in lower ||
+            "xhslink.com/" in lower
+        )
+        if (!isShortShare) return@withContext rawUrl
 
         val cookieHeader = HistoryRepository.getCookieHeaderString(context)
         runCatching {
-            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8000
-                readTimeout = 10000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-                if (!cookieHeader.isNullOrBlank()) {
-                    setRequestProperty("Cookie", cookieHeader)
+            var current = rawUrl
+            var finalHtml = ""
+            // 最多手動追蹤 6 層 HTTP 301/302/307/308 跳轉，避免跨網域或帶 Cookie 時系統自動跳轉中斷
+            for (hop in 0 until 6) {
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 9000
+                    readTimeout = 11000
+                    instanceFollowRedirects = false
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    )
+                    setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    setRequestProperty("Accept-Language", "zh-HK,zh-TW;q=0.9,en-US;q=0.8,en;q=0.7")
+                    if (!cookieHeader.isNullOrBlank()) {
+                        setRequestProperty("Cookie", cookieHeader)
+                    }
                 }
-            }
-            conn.connect()
-            val finalUrl = conn.url?.toString().orEmpty()
-            if (finalUrl.startsWith("http") && "/share/" !in finalUrl.lowercase()) {
-                return@runCatching finalUrl
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location").orEmpty()
+                    if (loc.isBlank()) break
+                    current = if (loc.startsWith("http")) loc else URL(URL(current), loc).toString()
+                    continue
+                }
+                finalHtml = runCatching {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                }.getOrDefault("")
+                break
             }
 
-            // 若未直接跳轉至 /post/，嘗試從 HTML canonical / og:url / 文字提取標準貼文連結
-            val body = runCatching {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            }.getOrDefault("")
-            if (body.isNotBlank()) {
-                val doc = Jsoup.parse(body, finalUrl.ifBlank { rawUrl })
+            val currentLower = current.lowercase()
+            if (current.startsWith("http") &&
+                "/share/" !in currentLower &&
+                "fb.watch/" !in currentLower &&
+                "vm.tiktok.com/" !in currentLower &&
+                "vt.tiktok.com/" !in currentLower
+            ) {
+                return@runCatching current
+            }
+
+            if (finalHtml.isNotBlank()) {
+                val doc = Jsoup.parse(finalHtml, current)
                 val canonical = doc.select("link[rel=canonical], meta[property=og:url]")
                     .mapNotNull { it.attr("href").ifBlank { it.attr("content") }.takeIf { u -> u.isNotBlank() } }
-                    .firstOrNull { u -> "/post/" in u }
+                    .firstOrNull { u ->
+                        val ul = u.lowercase()
+                        "/post/" in ul || "/reel/" in ul || "/videos/" in ul || "/watch" in ul || "/posts/" in ul || "/permalink.php" in ul
+                    }
                 if (!canonical.isNullOrBlank()) {
-                    return@runCatching if (canonical.startsWith("http")) canonical else "https://www.threads.com${if (canonical.startsWith("/")) "" else "/"}$canonical"
+                    return@runCatching if (canonical.startsWith("http")) canonical else URL(URL(current), canonical).toString()
                 }
 
-                val postMatch = Regex("""https?://(?:www\.)?threads\.(?:net|com)/@[^/"'\s<>]+/post/[^/"'\s<>?#]+""").find(body)
-                if (postMatch != null) {
-                    return@runCatching postMatch.value
-                }
+                // Threads 標準貼文正則
+                val threadsMatch = Regex("""https?://(?:www\.)?threads\.(?:net|com)/@[^/"'\s<>]+/post/[^/"'\s<>?#]+""").find(finalHtml)
+                if (threadsMatch != null) return@runCatching threadsMatch.value
+
+                // Facebook 標準影片/貼文正則
+                val fbMatch = Regex("""https?://(?:www\.|m\.)?facebook\.com/(?:reel/[^/"'\s<>?#]+|watch/?\?v=\d+|[^/"'\s<>]+/(?:videos|posts)/[^/"'\s<>?#]+|permalink\.php\?[^"'\s<>]+)""").find(finalHtml)
+                if (fbMatch != null) return@runCatching fbMatch.value
             }
-            rawUrl
+            if (current.startsWith("http")) current else rawUrl
         }.getOrDefault(rawUrl)
     }
 
@@ -458,7 +494,7 @@ object DownloadEngine {
             onQueueUpdate(queueList.toList())
 
             urls.forEachIndexed { index, rawUrl ->
-                val url = resolveThreadsShareUrl(context, rawUrl)
+                val url = resolveShareShortUrl(context, rawUrl)
                 val platform = detectPlatform(url)
                 val platformDir = File(baseDir, platform)
                 if (!platformDir.exists()) platformDir.mkdirs()

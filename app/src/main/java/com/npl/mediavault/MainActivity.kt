@@ -205,6 +205,7 @@ fun AlbumImagePickerDialog(
     onDismiss: () -> Unit,
     onConfirmDownload: (List<ScannedImageCandidate>) -> Unit
 ) {
+    val context = LocalContext.current
     var largeOnly by remember { mutableStateOf(false) }
     val displayList = remember(candidates, largeOnly) {
         if (!largeOnly) candidates
@@ -223,7 +224,7 @@ fun AlbumImagePickerDialog(
     previewUrl?.let { fullUrl ->
         var fullBitmap by remember(fullUrl) { mutableStateOf<Bitmap?>(null) }
         LaunchedEffect(fullUrl) {
-            fullBitmap = DownloadEngine.loadFullResolutionImage(fullUrl)
+            fullBitmap = DownloadEngine.loadFullResolutionImage(fullUrl, HistoryRepository.getCookieHeaderString(context))
         }
         Dialog(
             onDismissRequest = { previewUrl = null },
@@ -348,7 +349,7 @@ fun AlbumImagePickerDialog(
                         var thumbBitmap by remember(item.imageUrl) { mutableStateOf<Bitmap?>(null) }
 
                         LaunchedEffect(item.imageUrl) {
-                            thumbBitmap = DownloadEngine.loadRemoteThumbnail(item.imageUrl)
+                            thumbBitmap = DownloadEngine.loadRemoteThumbnail(item.imageUrl, HistoryRepository.getCookieHeaderString(context))
                         }
 
                         Surface(
@@ -641,42 +642,60 @@ fun SocialWebViewLoginDialog(
     val context = LocalContext.current
     var currentPageUrl by remember { mutableStateOf(platform.loginUrl) }
     var isLoading by remember { mutableStateOf(true) }
+    var loadErrorText by remember { mutableStateOf<String?>(null) }
+    var useDesktopUA by remember { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    val mobileUA =
+        "Mozilla/5.0 (Linux; Android 15; SM-F9660) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    val desktopUA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.96f)
-                .fillMaxHeight(0.9f),
-            shape = RoundedCornerShape(20.dp),
+                .fillMaxWidth(0.97f)
+                .fillMaxHeight(0.92f)
+                .imePadding(),
+            shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 4.dp
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                // 頂部標題與操作列
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "${platform.displayName} 帳號登入管理",
+                            "${platform.displayName} 帳號登入",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            "登入完成後按右上角「完成並儲存」，Cookie 僅存於本機",
-                            style = MaterialTheme.typography.bodySmall,
+                            currentPageUrl,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         Button(
                             onClick = {
                                 val cm = CookieManager.getInstance()
@@ -698,12 +717,12 @@ fun SocialWebViewLoginDialog(
                                     Toast.makeText(context, "✅ 已儲存 ${platform.displayName} 本機登入狀態", Toast.LENGTH_SHORT).show()
                                     onLoginSaved()
                                 } else {
-                                    Toast.makeText(context, "尚未偵測到登入 Cookie，請先完成帳號登入", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "未偵測到 Cookie，請先輸入帳號密碼完成登入", Toast.LENGTH_SHORT).show()
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Text("完成並儲存")
+                            Text("完成並儲存", style = MaterialTheme.typography.labelMedium)
                         }
                         IconButton(onClick = onDismiss) {
                             Icon(Icons.Default.Close, contentDescription = "關閉")
@@ -711,51 +730,149 @@ fun SocialWebViewLoginDialog(
                     }
                 }
 
+                // 輔助工具列：重新載入、切換桌面版/手機版（若手機版白屏或阻擋可一鍵切桌面版登入）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            loadErrorText = null
+                            isLoading = true
+                            webViewRef?.reload()
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("重新載入", style = MaterialTheme.typography.labelSmall)
+                    }
+
+                    FilterChip(
+                        selected = useDesktopUA,
+                        onClick = {
+                            useDesktopUA = !useDesktopUA
+                            loadErrorText = null
+                            isLoading = true
+                            webViewRef?.apply {
+                                settings.userAgentString = if (useDesktopUA) desktopUA else mobileUA
+                                loadUrl(platform.loginUrl)
+                            }
+                        },
+                        label = {
+                            Text(
+                                if (useDesktopUA) "目前：電腦版網頁" else "若白屏點此切電腦版",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    )
+                }
+
                 if (isLoading) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
-                AndroidView(
+                loadErrorText?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            "載入提示：$err（可嘗試點上方「切電腦版」或「重新載入」）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                }
+
+                // 使用明確填充容器承載 WebView，確保 Android 14/15 Compose Dialog 內高度不為 0 且可彈出鍵盤輸入
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            val cm = CookieManager.getInstance()
-                            cm.setAcceptCookie(true)
-                            cm.setAcceptThirdPartyCookies(this, true)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            settings.userAgentString =
-                                "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                        .fillMaxWidth()
+                        .background(Color.White)
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = android.view.ViewGroup.LayoutParams(
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                isFocusable = true
+                                isFocusableInTouchMode = true
+                                setBackgroundColor(android.graphics.Color.WHITE)
 
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val next = request?.url?.toString().orEmpty()
-                                    if (next.startsWith("http://") || next.startsWith("https://")) {
-                                        currentPageUrl = next
-                                        return false
+                                val cm = CookieManager.getInstance()
+                                cm.setAcceptCookie(true)
+                                cm.setAcceptThirdPartyCookies(this, true)
+
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.databaseEnabled = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                settings.setSupportZoom(true)
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.userAgentString = mobileUA
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val next = request?.url?.toString().orEmpty()
+                                        if (next.startsWith("http://") || next.startsWith("https://")) {
+                                            currentPageUrl = next
+                                            return false
+                                        }
+                                        // 攔截 fb:// 或 intent:// 外部喚起，強制留喺 WebView 內完成網頁登入
+                                        return true
                                     }
-                                    return true
-                                }
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    super.onPageFinished(view, url)
-                                    isLoading = false
-                                    if (!url.isNullOrBlank()) currentPageUrl = url
-                                    CookieManager.getInstance().flush()
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        super.onPageStarted(view, url, favicon)
+                                        isLoading = true
+                                        loadErrorText = null
+                                        if (!url.isNullOrBlank()) currentPageUrl = url
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        isLoading = false
+                                        if (!url.isNullOrBlank()) currentPageUrl = url
+                                        CookieManager.getInstance().flush()
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: android.webkit.WebResourceError?
+                                    ) {
+                                        super.onReceivedError(view, request, error)
+                                        if (request?.isForMainFrame == true) {
+                                            isLoading = false
+                                            loadErrorText = error?.description?.toString() ?: "網頁載入失敗"
+                                        }
+                                    }
                                 }
+                                webChromeClient = WebChromeClient()
+                                webViewRef = this
+                                loadUrl(platform.loginUrl)
                             }
-                            webChromeClient = WebChromeClient()
-                            loadUrl(platform.loginUrl)
                         }
-                    }
-                )
+                    )
+                }
             }
         }
     }
@@ -793,7 +910,7 @@ fun MediaVaultScreen(
     var isDownloading by remember { mutableStateOf(false) }
     var isScanningImages by remember { mutableStateOf(false) }
     var progressValue by remember { mutableFloatStateOf(0f) }
-    var statusMessage by remember { mutableStateOf("v1.7.0：內置全社交平台帳號登入・防重複記憶・縮圖勾選・單一 PDF 合併") }
+    var statusMessage by remember { mutableStateOf("v1.7.2：縮圖與原圖帶登入 Cookie・內置登入與短網址還原・單一 PDF 合併") }
     var historyList by remember { mutableStateOf(HistoryRepository.loadHistory(context)) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedPlatformFilter by remember { mutableStateOf("全部") }
@@ -1197,8 +1314,18 @@ fun MediaVaultScreen(
                                             if (loggedIn) {
                                                 OutlinedButton(
                                                     onClick = {
-                                                        CookieManager.getInstance().removeAllCookies(null)
-                                                        CookieManager.getInstance().flush()
+                                                        val cm = CookieManager.getInstance()
+                                                        sp.domains.forEach { dom ->
+                                                            val u = "https://${dom.removePrefix(".")}"
+                                                            val existing = cm.getCookie(u).orEmpty()
+                                                            existing.split(";").forEach { kv ->
+                                                                val k = kv.substringBefore("=").trim()
+                                                                if (k.isNotEmpty()) {
+                                                                    cm.setCookie(u, "$k=; Max-Age=0")
+                                                                }
+                                                            }
+                                                        }
+                                                        cm.flush()
                                                         HistoryRepository.clearPlatformLogin(context, sp)
                                                         loginRefreshTick++
                                                         Toast.makeText(context, "已清除 ${sp.displayName} 登入狀態", Toast.LENGTH_SHORT).show()
@@ -1743,7 +1870,7 @@ fun MediaVaultScreen(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.7.0",
+                                text = "v1.7.2",
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
