@@ -3,14 +3,26 @@ package com.npl.mediavault
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.pdf.PdfDocument
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.Jsoup
 import java.io.File
 import java.io.FileOutputStream
@@ -19,6 +31,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.coroutines.resume
 
 enum class ComicScanMode(val title: String, val desc: String) {
     ALBUM_OR_SCROLL("相簿／直落長卷漫畫", "單頁或多條連結內含多張圖片，分批抓取後統一合併成單一 PDF"),
@@ -38,7 +51,7 @@ object PdfAlbumEngine {
     private fun isNoiseIconUrl(url: String): Boolean {
         val u = url.lowercase()
         return "favicon" in u || "avatar" in u || "emoji" in u || "icon" in u || "logo" in u ||
-                u.endsWith(".svg") || u.endsWith(".gif") || "data:image" in u || "pixel" in u || "1x1" in u
+                u.endsWith(".svg") || u.endsWith(".gif") || "pixel" in u || "1x1" in u
     }
 
     private fun extractPageImages(docUrl: String, html: String): List<CollectedPageImage> {
@@ -131,9 +144,6 @@ object PdfAlbumEngine {
         }.getOrNull()
     }
 
-    /**
-     * 帶來源網頁 Referer 與防盜鏈標頭下載單張圖片；若來源 Referer 遭拒，自動退回圖片網域 Origin 或無 Referer 重試一次
-     */
     private fun downloadImageWithAntiHotlink(
         imageUrl: String,
         pageRefererUrl: String,
@@ -182,8 +192,171 @@ object PdfAlbumEngine {
     }
 
     /**
-     * 支援單條或多條連結（例如第一冊、第二冊、第三冊連結一次貼入）統一收集圖片與來源網頁 Referer，
-     * 並將所有批次合併進同一份 PDF，唔會拆成多本獨立 PDF。
+     * 當普通 HTTP 下載圖片失敗時，改用內置 WebView 載入來源網頁，
+     * 透過 JS 將已渲染在頁面上的高畫質圖片轉為 Canvas Base64 / data:image 直接截取並寫入暫存檔！
+     */
+    suspend fun captureImagesViaWebViewCanvas(
+        context: Context,
+        sourcePageUrls: List<String>,
+        tempDir: File,
+        maxImagesLimit: Int = 600,
+        onStatus: (String) -> Unit
+    ): List<File> = suspendCancellableCoroutine { cont ->
+        val mainHandler = Handler(Looper.getMainLooper())
+        mainHandler.post {
+            val capturedFiles = mutableListOf<File>()
+            val uniquePages = sourcePageUrls.map { it.trim() }.filter { it.startsWith("http") }.distinct()
+            if (uniquePages.isEmpty()) {
+                if (cont.isActive) cont.resume(emptyList())
+                return@post
+            }
+
+            var finished = false
+            var webView: WebView? = null
+            var pageIndex = 0
+            var fileCounter = 0
+
+            fun finishNow() {
+                if (finished) return
+                finished = true
+                runCatching {
+                    webView?.stopLoading()
+                    webView?.destroy()
+                }
+                if (cont.isActive) cont.resume(capturedFiles.toList())
+            }
+
+            val hardTimeout = Runnable { finishNow() }
+            mainHandler.postDelayed(hardTimeout, 45000L)
+
+            cont.invokeOnCancellation {
+                mainHandler.removeCallbacks(hardTimeout)
+                mainHandler.post {
+                    runCatching {
+                        webView?.stopLoading()
+                        webView?.destroy()
+                    }
+                }
+            }
+
+            val captureJs = """
+                (function() {
+                    var results = [];
+                    var imgs = Array.from(document.querySelectorAll('img'));
+                    for (var i = 0; i < imgs.length; i++) {
+                        if (results.length >= 80) break;
+                        var img = imgs[i];
+                        var w = img.naturalWidth || img.width || 0;
+                        var h = img.naturalHeight || img.height || 0;
+                        if (w < 140 || h < 140) continue;
+                        try {
+                            var canvas = document.createElement('canvas');
+                            canvas.width = w;
+                            canvas.height = h;
+                            var ctx = canvas.getContext('2d');
+                            ctx.drawImage(img, 0, 0, w, h);
+                            var dataUrl = canvas.toDataURL('image/jpeg', 0.90);
+                            if (dataUrl && dataUrl.startsWith('data:image/jpeg;base64,')) {
+                                results.push(dataUrl.substring('data:image/jpeg;base64,'.length));
+                            }
+                        } catch (e) {
+                            // 跨域 taint 則略過此張，交由其他圖片或下一頁處理
+                        }
+                    }
+                    return JSON.stringify(results);
+                })();
+            """.trimIndent()
+
+            fun loadNextPage() {
+                if (finished || pageIndex >= uniquePages.size || capturedFiles.size >= maxImagesLimit) {
+                    mainHandler.removeCallbacks(hardTimeout)
+                    finishNow()
+                    return
+                }
+                val targetUrl = uniquePages[pageIndex]
+                onStatus("🌐 HTTP 受阻，改用內置 WebView 截取第 ${pageIndex + 1}/${uniquePages.size} 頁圖片...")
+
+                var pageCaptured = false
+                val pageTimer = Runnable {
+                    if (!pageCaptured && !finished) {
+                        pageCaptured = true
+                        pageIndex++
+                        loadNextPage()
+                    }
+                }
+
+                webView?.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (pageCaptured || finished) return
+                        mainHandler.postDelayed({
+                            if (pageCaptured || finished) return@postDelayed
+                            view?.evaluateJavascript(captureJs) { raw ->
+                                if (pageCaptured || finished) return@evaluateJavascript
+                                pageCaptured = true
+                                mainHandler.removeCallbacks(pageTimer)
+
+                                runCatching {
+                                    val unescaped = if (raw != null && raw.startsWith(""") && raw.endsWith(""")) {
+                                        JSONTokener(raw).nextValue().toString()
+                                    } else {
+                                        raw.orEmpty()
+                                    }
+                                    if (unescaped.startsWith("[")) {
+                                        val arr = JSONArray(unescaped)
+                                        for (k in 0 until arr.length()) {
+                                            if (capturedFiles.size >= maxImagesLimit) break
+                                            val b64 = arr.optString(k, "")
+                                            if (b64.length > 512) {
+                                                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                                if (bytes.size > 512) {
+                                                    fileCounter++
+                                                    val outF = File(
+                                                        tempDir,
+                                                        "wv_${String.format(Locale.US, "%04d", fileCounter)}.jpg"
+                                                    )
+                                                    outF.writeBytes(bytes)
+                                                    capturedFiles.add(outF)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                onStatus("📸 已透過 WebView 截取 ${capturedFiles.size} 張圖片...")
+                                pageIndex++
+                                loadNextPage()
+                            }
+                        }, 1800L)
+                    }
+                }
+
+                mainHandler.postDelayed(pageTimer, 14000L)
+                webView?.loadUrl(targetUrl)
+            }
+
+            runCatching {
+                webView = WebView(context.applicationContext).apply {
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.loadsImagesAutomatically = true
+                    settings.blockNetworkImage = false
+                    settings.userAgentString = MOBILE_UA
+                    webChromeClient = WebChromeClient()
+                }
+                loadNextPage()
+            }.onFailure {
+                mainHandler.removeCallbacks(hardTimeout)
+                finishNow()
+            }
+        }
+    }
+
+    /**
+     * 支援單條或多條連結（例如第一冊、第二冊、第三冊連結一次貼入）統一收集圖片與來源網頁 Referer
      */
     suspend fun collectImageItemsFromText(
         context: Context,
@@ -239,14 +412,13 @@ object PdfAlbumEngine {
                 }
             }
 
+            // 若靜態 HTML 掃描完全沒抓到任何圖片，仍可讓後續流程走 WebView 載入頁面截取
             if (allItems.isEmpty()) {
-                val isDmm = startUrls.any { "dmm.com" in it.lowercase() || "dmm.co.jp" in it.lowercase() }
-                val hint = if (isDmm) {
-                    "偵測到 DMM 網址：DMM 網頁／已購作品頁面若使用加密串流閱讀器（DRM）或需要登入 Session，一般靜態爬蟲無法直接抓出受保護的閱讀器畫格；若為一般公開圖集可先於「設定」匯入 cookies.txt 再試。"
-                } else {
-                    "未能在此網址找到可下載的圖片，請確認網頁為公開、非純動態加密且非防盜鏈。"
+                val fallbackPages = startUrls.map { u ->
+                    val res = DownloadEngine.cleanTrackingParams(DownloadEngine.resolveShareShortUrl(context, u))
+                    CollectedPageImage(imageUrl = res, refererUrl = res)
                 }
-                Result.failure(IllegalStateException(hint))
+                Result.success(fallbackPages)
             } else {
                 Result.success(allItems.values.toList())
             }
@@ -255,9 +427,6 @@ object PdfAlbumEngine {
         }
     }
 
-    /**
-     * 保留相容性介面：僅回傳圖片網址清單
-     */
     suspend fun collectImageUrlsFromText(
         context: Context,
         rawText: String,
@@ -271,7 +440,9 @@ object PdfAlbumEngine {
     }
 
     /**
-     * 分批下載圖片（使用來源網頁 Referer 與防盜鏈備援）-> 依序寫入同一份 PDF 檔 -> 自動刪除所有暫存圖片
+     * 1. 先以普通 HTTP（帶來源網頁 Referer 與防盜鏈備援）分批下載圖片
+     * 2. 若普通 HTTP 完全下載不到圖片，自動改用內置 WebView 載入來源網頁並直接截取圖片
+     * 3. 統一寫入單一 PDF 檔並自動刪除暫存圖片
      */
     suspend fun buildMergedPdfFromItemsAndCleanupTempImages(
         context: Context,
@@ -296,17 +467,13 @@ object PdfAlbumEngine {
                 .ifBlank { "MediaVault_單一合集_$stamp" }
             val finalPdfFile = File(pdfOutDir, "${cleanBaseName}.pdf")
 
-            val pdfDocument = PdfDocument()
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            var pageNumber = 0
-
             val batchSize = 25
             val totalBatches = ((imageItems.size + batchSize - 1) / batchSize).coerceAtLeast(1)
 
             imageItems.forEachIndexed { index, item ->
                 val batchNo = (index / batchSize) + 1
                 val pct = (index + 1).toFloat() / imageItems.size.coerceAtLeast(1)
-                onProgress(pct * 0.7f, "第 $batchNo/$totalBatches 批下載中（${index + 1}/${imageItems.size} 張）...")
+                onProgress(pct * 0.65f, "第 $batchNo/$totalBatches 批 HTTP 下載中（${index + 1}/${imageItems.size} 張）...")
 
                 val tempImg = File(tempDir, "img_${String.format(Locale.US, "%04d", index + 1)}.bin")
                 val ok = downloadImageWithAntiHotlink(
@@ -320,12 +487,36 @@ object PdfAlbumEngine {
                 }
             }
 
+            // 當普通 HTTP 下載失敗（0 張成功），自動改用內置 WebView 載入來源網頁並直接截取圖片
             if (downloadedTempFiles.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("圖片未能成功下載（可能受防盜鏈或需登入限制），無法產生 PDF。"))
+                val pagesToCapture = imageItems
+                    .flatMap { listOf(it.refererUrl, it.imageUrl) }
+                    .filter { it.startsWith("http") }
+                    .distinct()
+
+                val webViewCaptures = captureImagesViaWebViewCanvas(
+                    context = context,
+                    sourcePageUrls = pagesToCapture,
+                    tempDir = tempDir,
+                    maxImagesLimit = 600
+                ) { wvMsg ->
+                    onProgress(0.68f, wvMsg)
+                }
+                downloadedTempFiles.addAll(webViewCaptures)
             }
 
+            if (downloadedTempFiles.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException("普通 HTTP 與內置 WebView 皆未能截取到有效圖片（可能受加密串流、驗證或登入限制），無法產生 PDF。")
+                )
+            }
+
+            val pdfDocument = PdfDocument()
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            var pageNumber = 0
+
             downloadedTempFiles.forEachIndexed { idx, imgFile ->
-                val pct = 0.7f + ((idx + 1).toFloat() / downloadedTempFiles.size.coerceAtLeast(1)) * 0.3f
+                val pct = 0.72f + ((idx + 1).toFloat() / downloadedTempFiles.size.coerceAtLeast(1)) * 0.28f
                 onProgress(pct, "正在合成同一份 PDF 第 ${idx + 1}/${downloadedTempFiles.size} 頁...")
 
                 val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -391,9 +582,6 @@ object PdfAlbumEngine {
         }
     }
 
-    /**
-     * 保留相容性介面：僅傳入圖片網址清單時亦可使用防盜鏈下載器
-     */
     suspend fun buildSingleMergedPdfAndCleanupTempImages(
         context: Context,
         imageUrls: List<String>,

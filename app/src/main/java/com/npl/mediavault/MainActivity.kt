@@ -910,7 +910,7 @@ fun MediaVaultScreen(
     var isDownloading by remember { mutableStateOf(false) }
     var isScanningImages by remember { mutableStateOf(false) }
     var progressValue by remember { mutableFloatStateOf(0f) }
-    var statusMessage by remember { mutableStateOf("v1.7.4：PDF 來源網頁 Referer 防盜鏈下載・WebView JS 抓輪播・單一 PDF 合併") }
+    var statusMessage by remember { mutableStateOf("v1.7.5：HTTP 失敗自動改用 WebView 截取圖片轉 PDF・防盜鏈下載・單一 PDF 合併") }
     var historyList by remember { mutableStateOf(HistoryRepository.loadHistory(context)) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedPlatformFilter by remember { mutableStateOf("全部") }
@@ -1870,7 +1870,7 @@ fun MediaVaultScreen(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.7.4",
+                                text = "v1.7.5",
                                 maxLines = 1,
                                 softWrap = false,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
