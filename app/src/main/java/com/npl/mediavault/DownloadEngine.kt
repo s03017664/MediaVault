@@ -6,7 +6,17 @@ import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
+import kotlin.coroutines.resume
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -193,6 +203,212 @@ object DownloadEngine {
         }.getOrDefault(rawUrl)
     }
 
+    /**
+     * 清理 Instagram / Threads / Facebook 網址的追蹤查詢參數（如 ?xmt=、?slof=、?img_index=、?knvt=、?igshid=）
+     */
+    fun cleanTrackingParams(rawUrl: String): String {
+        return runCatching {
+            val uri = Uri.parse(rawUrl.trim())
+            val host = (uri.host ?: "").lowercase()
+            val path = (uri.path ?: "").trimEnd('/')
+            when {
+                "threads.com" in host || "threads.net" in host -> {
+                    "https://www.threads.net$path"
+                }
+                "instagram.com" in host -> {
+                    "https://www.instagram.com$path/"
+                }
+                "facebook.com" in host && ("/posts/" in path || "/reel/" in path || "/videos/" in path) -> {
+                    "https://www.facebook.com$path"
+                }
+                else -> rawUrl.trim()
+            }
+        }.getOrDefault(rawUrl.trim())
+    }
+
+    /**
+     * 使用隱藏 WebView 載入頁面並執行 JavaScript（含自動點擊 IG 輪播「下一張」按鈕及讀取網路/DOM 圖片），
+     * 專治 Instagram 多圖輪播 (Carousel) 與 Threads 動態 SPA 頁面！
+     */
+    suspend fun scanImagesWithWebViewJs(
+        context: Context,
+        pageUrl: String,
+        onStatus: ((String) -> Unit)? = null
+    ): List<ScannedImageCandidate> = suspendCancellableCoroutine { cont ->
+        val mainHandler = Handler(Looper.getMainLooper())
+        mainHandler.post {
+            var finished = false
+            var webView: WebView? = null
+
+            fun finishWith(list: List<ScannedImageCandidate>) {
+                if (finished) return
+                finished = true
+                runCatching {
+                    webView?.stopLoading()
+                    webView?.destroy()
+                }
+                if (cont.isActive) cont.resume(list)
+            }
+
+            // 總逾時保護 22 秒
+            val timeoutRunnable = Runnable {
+                finishWith(emptyList())
+            }
+            mainHandler.postDelayed(timeoutRunnable, 22000L)
+
+            cont.invokeOnCancellation {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                mainHandler.post {
+                    runCatching {
+                        webView?.stopLoading()
+                        webView?.destroy()
+                    }
+                }
+            }
+
+            runCatching {
+                onStatus?.invoke("🌐 啟動內置瀏覽器渲染 IG / Threads 動態輪播...")
+                val wv = WebView(context.applicationContext).apply {
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.loadsImagesAutomatically = true
+                    settings.blockNetworkImage = false
+                    settings.userAgentString =
+                        "Mozilla/5.0 (Linux; Android 15; SM-F9660) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    webChromeClient = WebChromeClient()
+                }
+                webView = wv
+
+                // 注入 JS 掃描器：收集目前 DOM 大圖、og:image、video poster，並自動按輪播下一張按鈕最多 12 次
+                val scanStepJs = """
+                    (function() {
+                        window.__mvCollected = window.__mvCollected || [];
+                        function addUrl(u) {
+                            if (!u || typeof u !== 'string') return;
+                            if (!u.startsWith('http')) return;
+                            var low = u.toLowerCase();
+                            if (low.includes('favicon') || low.includes('emoji') || low.includes('sprite') || low.endsWith('.svg') || low.endsWith('.gif')) return;
+                            // 排除 IG/Threads 頭像小圖 (150x150 / s150x150 / profile_pic)
+                            if (low.includes('s150x150') || low.includes('150x150') || low.includes('profile_pic')) return;
+                            if (window.__mvCollected.indexOf(u) === -1) {
+                                window.__mvCollected.push(u);
+                            }
+                        }
+
+                        // 1. 掃描文章/主體內所有高清 img 與 srcset 最大圖
+                        var imgs = document.querySelectorAll('article img, main img, div[role="button"] img, img');
+                        imgs.forEach(function(img) {
+                            var w = img.naturalWidth || img.width || 0;
+                            var h = img.naturalHeight || img.height || 0;
+                            var alt = (img.alt || '').toLowerCase();
+                            if (alt.includes('profile picture') || alt.includes('大頭貼照') || alt.includes('頭像')) return;
+                            if ((w >= 260 && h >= 200) || (w === 0 && h === 0)) {
+                                if (img.srcset) {
+                                    var parts = img.srcset.split(',');
+                                    var best = parts[parts.length - 1].trim().split(/\s+/)[0];
+                                    if (best) addUrl(best);
+                                }
+                                if (img.currentSrc) addUrl(img.currentSrc);
+                                if (img.src) addUrl(img.src);
+                            }
+                        });
+
+                        // 2. 掃描 video poster 封面
+                        document.querySelectorAll('video').forEach(function(v) {
+                            if (v.poster) addUrl(v.poster);
+                        });
+
+                        // 3. 嘗試點擊 Instagram / Threads 輪播「下一張 (Next)」按鈕以展開隱藏投影片
+                        var nextBtns = document.querySelectorAll(
+                            'button[aria-label="Next"], button[aria-label="下一則"], button[aria-label="下一張"], div[role="button"][aria-label="Next"], div[role="button"][aria-label="下一則"]'
+                        );
+                        var clicked = false;
+                        nextBtns.forEach(function(btn) {
+                            if (!clicked && btn.offsetParent !== null) {
+                                btn.click();
+                                clicked = true;
+                            }
+                        });
+
+                        return JSON.stringify({
+                            urls: window.__mvCollected,
+                            clickedNext: clicked
+                        });
+                    })();
+                """.trimIndent()
+
+                var stepCount = 0
+                fun runExtractionLoop() {
+                    if (finished) return
+                    wv.evaluateJavascript(scanStepJs) { rawResult ->
+                        if (finished) return@evaluateJavascript
+                        var extractedUrls = emptyList<String>()
+                        var clickedNext = false
+                        runCatching {
+                            // evaluateJavascript 回傳 JSON 字串（帶雙引號轉義）
+                            val unescaped = if (rawResult != null && rawResult.startsWith(""") && rawResult.endsWith(""")) {
+                                org.json.JSONTokener(rawResult).nextValue().toString()
+                            } else {
+                                rawResult.orEmpty()
+                            }
+                            if (unescaped.startsWith("{")) {
+                                val obj = org.json.JSONObject(unescaped)
+                                clickedNext = obj.optBoolean("clickedNext", false)
+                                val arr = obj.optJSONArray("urls") ?: JSONArray()
+                                extractedUrls = (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { it.startsWith("http") } }
+                            }
+                        }
+
+                        stepCount++
+                        onStatus?.invoke("🔍 正在掃描輪播第 $stepCount 頁（已發現 ${extractedUrls.size} 張高畫質圖片）...")
+
+                        // 若剛點擊了輪播下一張且未達上限 12 步，等待 900ms 讓下一張圖載入後繼續抓
+                        if (clickedNext && stepCount < 12) {
+                            mainHandler.postDelayed({ runExtractionLoop() }, 900L)
+                        } else if (extractedUrls.isEmpty() && stepCount < 3) {
+                            // 首次若 SPA 尚未渲染出圖片，多等 1.5 秒重試
+                            mainHandler.postDelayed({ runExtractionLoop() }, 1500L)
+                        } else {
+                            mainHandler.removeCallbacks(timeoutRunnable)
+                            val candidates = extractedUrls.distinct().mapIndexed { idx, imgUrl ->
+                                val isDup = HistoryRepository.findPreviousDownload(context, imgUrl) != null
+                                ScannedImageCandidate(
+                                    id = imgUrl,
+                                    imageUrl = imgUrl,
+                                    title = "輪播原圖_${idx + 1}",
+                                    sourcePageUrl = pageUrl,
+                                    alreadyDownloaded = isDup
+                                )
+                            }
+                            finishWith(candidates)
+                        }
+                    }
+                }
+
+                wv.webViewClient = object : WebViewClient() {
+                    private var loopStarted = false
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (!loopStarted && !finished) {
+                            loopStarted = true
+                            // 等待前端 JS 初始化 DOM 後開始輪詢輪播
+                            mainHandler.postDelayed({ runExtractionLoop() }, 1800L)
+                        }
+                    }
+                }
+
+                wv.loadUrl(pageUrl)
+            }.onFailure {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                finishWith(emptyList())
+            }
+        }
+    }
+
     fun extractUrls(rawText: String): List<String> {
         val regex = Regex("""https?://[^\s一-龥"'<>]+""")
         return regex.findAll(rawText).map { it.value.trimEnd('.', ',', ')', ']') }.distinct().toList()
@@ -227,18 +443,27 @@ object DownloadEngine {
         else String.format(Locale.getDefault(), "%.0f KB", bytes / 1024.0)
     }
 
-    suspend fun scanImagesFromWebPage(context: Context, rawInput: String): Result<List<ScannedImageCandidate>> = withContext(Dispatchers.IO) {
+    suspend fun scanImagesFromWebPage(
+        context: Context,
+        rawInput: String,
+        onStatus: ((String) -> Unit)? = null
+    ): Result<List<ScannedImageCandidate>> = withContext(Dispatchers.IO) {
         try {
-            val urls = extractUrls(rawInput)
-            if (urls.isEmpty()) {
+            val rawUrls = extractUrls(rawInput)
+            if (rawUrls.isEmpty()) {
                 return@withContext Result.failure(IllegalArgumentException("請先貼上有效網址"))
             }
 
             val cookieHeader = HistoryRepository.getCookieHeaderString(context)
             val found = linkedMapOf<String, ScannedImageCandidate>()
 
-            urls.forEach { pageUrl ->
+            for (rawPageUrl in rawUrls) {
+                onStatus?.invoke("🔗 正在解析網址跳轉...")
+                val resolvedUrl = resolveShareShortUrl(context, rawPageUrl)
+                val pageUrl = cleanTrackingParams(resolvedUrl)
+                val platform = detectPlatform(pageUrl)
                 val cleanLower = pageUrl.substringBefore("?").lowercase()
+
                 if (cleanLower.endsWith(".jpg") || cleanLower.endsWith(".jpeg") || cleanLower.endsWith(".png") || cleanLower.endsWith(".webp")) {
                     val isDup = HistoryRepository.findPreviousDownload(context, pageUrl) != null
                     found[pageUrl] = ScannedImageCandidate(
@@ -248,29 +473,82 @@ object DownloadEngine {
                         sourcePageUrl = pageUrl,
                         alreadyDownloaded = isDup
                     )
-                    return@forEach
+                    continue
                 }
 
-                val conn = Jsoup.connect(pageUrl)
-                    .userAgent("Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-                    .referrer(pageUrl)
-                    .timeout(12000)
-                    .followRedirects(true)
-                if (!cookieHeader.isNullOrBlank()) {
-                    conn.header("Cookie", cookieHeader)
+                // 針對 Instagram 與 Threads 動態 SPA 頁面，優先使用 WebView 執行 JS 展開輪播並抓全高畫質原圖
+                if (platform == "Instagram" || platform == "Threads") {
+                    val webViewHits = scanImagesWithWebViewJs(context, pageUrl, onStatus)
+                    webViewHits.forEach { hit ->
+                        found.putIfAbsent(hit.id, hit)
+                    }
+                    if (found.isNotEmpty()) continue
                 }
-                val doc = conn.get()
 
-                doc.select("meta[property=og:image], meta[name=twitter:image]").forEach { meta ->
-                    val absUrl = meta.absUrl("content").ifBlank { meta.attr("content") }
-                    if (absUrl.startsWith("http") && !isNoiseIconUrl(absUrl)) {
-                        val isDup = HistoryRepository.findPreviousDownload(context, absUrl) != null
+                // 一般網頁或後備方案：使用 Jsoup 靜態解析
+                runCatching {
+                    val conn = Jsoup.connect(pageUrl)
+                        .userAgent("Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                        .referrer(pageUrl)
+                        .timeout(12000)
+                        .followRedirects(true)
+                    if (!cookieHeader.isNullOrBlank()) {
+                        conn.header("Cookie", cookieHeader)
+                    }
+                    val doc = conn.get()
+
+                    doc.select("meta[property=og:image], meta[name=twitter:image]").forEach { meta ->
+                        val absUrl = meta.absUrl("content").ifBlank { meta.attr("content") }
+                        if (absUrl.startsWith("http") && !isNoiseIconUrl(absUrl)) {
+                            val isDup = HistoryRepository.findPreviousDownload(context, absUrl) != null
+                            found.putIfAbsent(
+                                absUrl,
+                                ScannedImageCandidate(
+                                    id = absUrl,
+                                    imageUrl = absUrl,
+                                    title = "精選原圖_${found.size + 1}",
+                                    sourcePageUrl = pageUrl,
+                                    alreadyDownloaded = isDup
+                                )
+                            )
+                        }
+                    }
+
+                    doc.select("img").forEach { img ->
+                        val parentHref = img.parent()?.absUrl("href").orEmpty()
+                        val bestFromSrcset = img.attr("srcset")
+                            .split(",")
+                            .mapNotNull { entry ->
+                                val parts = entry.trim().split(Regex("""\s+"""))
+                                val candidate = parts.firstOrNull().orEmpty()
+                                if (candidate.startsWith("http")) candidate else null
+                            }
+                            .lastOrNull()
+
+                        val candidates = listOf(
+                            parentHref.takeIf { it.substringBefore("?").lowercase().matches(Regex(""".*\.(jpg|jpeg|png|webp)$""")) },
+                            img.absUrl("data-original"),
+                            img.absUrl("data-full-url"),
+                            img.absUrl("data-lazy-src"),
+                            img.absUrl("data-src"),
+                            bestFromSrcset,
+                            img.absUrl("src")
+                        ).filterNotNull().filter { it.startsWith("http") }
+
+                        val chosenUrl = candidates.firstOrNull { !isNoiseIconUrl(it) } ?: return@forEach
+
+                        val w = img.attr("width").toIntOrNull() ?: 999
+                        val h = img.attr("height").toIntOrNull() ?: 999
+                        if (w < 90 || h < 90) return@forEach
+
+                        val altTitle = img.attr("alt").trim().take(28).ifBlank { "相簿圖片_${found.size + 1}" }
+                        val isDup = HistoryRepository.findPreviousDownload(context, chosenUrl) != null
                         found.putIfAbsent(
-                            absUrl,
+                            chosenUrl,
                             ScannedImageCandidate(
-                                id = absUrl,
-                                imageUrl = absUrl,
-                                title = "精選原圖_${found.size + 1}",
+                                id = chosenUrl,
+                                imageUrl = chosenUrl,
+                                title = altTitle,
                                 sourcePageUrl = pageUrl,
                                 alreadyDownloaded = isDup
                             )
@@ -278,54 +556,19 @@ object DownloadEngine {
                     }
                 }
 
-                doc.select("img").forEach { img ->
-                    val parentHref = img.parent()?.absUrl("href").orEmpty()
-                    val bestFromSrcset = img.attr("srcset")
-                        .split(",")
-                        .mapNotNull { entry ->
-                            val parts = entry.trim().split(Regex("""\s+"""))
-                            val candidate = parts.firstOrNull().orEmpty()
-                            if (candidate.startsWith("http")) candidate else null
-                        }
-                        .lastOrNull()
-
-                    val candidates = listOf(
-                        parentHref.takeIf { it.substringBefore("?").lowercase().matches(Regex(""".*\.(jpg|jpeg|png|webp)$""")) },
-                        img.absUrl("data-original"),
-                        img.absUrl("data-full-url"),
-                        img.absUrl("data-lazy-src"),
-                        img.absUrl("data-src"),
-                        bestFromSrcset,
-                        img.absUrl("src")
-                    ).filterNotNull().filter { it.startsWith("http") }
-
-                    val chosenUrl = candidates.firstOrNull { !isNoiseIconUrl(it) } ?: return@forEach
-
-                    val w = img.attr("width").toIntOrNull() ?: 999
-                    val h = img.attr("height").toIntOrNull() ?: 999
-                    if (w < 90 || h < 90) return@forEach
-
-                    val altTitle = img.attr("alt").trim().take(28).ifBlank { "相簿圖片_${found.size + 1}" }
-                    val isDup = HistoryRepository.findPreviousDownload(context, chosenUrl) != null
-                    found.putIfAbsent(
-                        chosenUrl,
-                        ScannedImageCandidate(
-                            id = chosenUrl,
-                            imageUrl = chosenUrl,
-                            title = altTitle,
-                            sourcePageUrl = pageUrl,
-                            alreadyDownloaded = isDup
-                        )
-                    )
+                // 若靜態爬蟲仍無收穫（非 IG/Threads 的動態網頁），再用 WebView JS 補掃一次
+                if (found.isEmpty() && platform != "Instagram" && platform != "Threads") {
+                    val fallbackHits = scanImagesWithWebViewJs(context, pageUrl, onStatus)
+                    fallbackHits.forEach { hit -> found.putIfAbsent(hit.id, hit) }
                 }
             }
 
             if (found.isEmpty()) {
-                val isDmm = urls.any { "dmm.com" in it.lowercase() || "dmm.co.jp" in it.lowercase() }
+                val isDmm = rawUrls.any { "dmm.com" in it.lowercase() || "dmm.co.jp" in it.lowercase() }
                 val msg = if (isDmm) {
                     "未能從 DMM 網址抓出公開靜態圖片（DMM 購買／閱讀器頁面多數受加密串流保護，可嘗試於設定匯入 cookies.txt）"
                 } else {
-                    "此頁面未能掃描到公開圖片（可能為純影片貼文，請直接按「立即下載」）"
+                    "未能掃描到此貼文圖片（若為私人／限制貼文，請先於右上角設定登入該平台帳號後再試）"
                 }
                 Result.failure(IllegalStateException(msg))
             } else {
@@ -494,7 +737,7 @@ object DownloadEngine {
             onQueueUpdate(queueList.toList())
 
             urls.forEachIndexed { index, rawUrl ->
-                val url = resolveShareShortUrl(context, rawUrl)
+                val url = cleanTrackingParams(resolveShareShortUrl(context, rawUrl))
                 val platform = detectPlatform(url)
                 val platformDir = File(baseDir, platform)
                 if (!platformDir.exists()) platformDir.mkdirs()

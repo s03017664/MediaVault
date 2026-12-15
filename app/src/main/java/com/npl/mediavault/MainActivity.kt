@@ -577,7 +577,7 @@ fun PdfAlbumConverterPane(
                         isProcessing = true
                         progress = 0f
                         scope.launch {
-                            val scanRes = PdfAlbumEngine.collectImageUrlsFromText(
+                            val scanRes = PdfAlbumEngine.collectImageItemsFromText(
                                 context = context,
                                 rawText = comicInput,
                                 mode = scanMode,
@@ -586,11 +586,11 @@ fun PdfAlbumConverterPane(
                                 stepMessage = status
                             }
 
-                            scanRes.onSuccess { imgUrls ->
-                                stepMessage = "共收集 ${imgUrls.size} 張圖片，分批下載並合併成同一份 PDF..."
-                                val pdfRes = PdfAlbumEngine.buildSingleMergedPdfAndCleanupTempImages(
+                            scanRes.onSuccess { imgItems ->
+                                stepMessage = "共收集 ${imgItems.size} 張圖片，帶來源 Referer 分批下載並合併成同一份 PDF..."
+                                val pdfRes = PdfAlbumEngine.buildMergedPdfFromItemsAndCleanupTempImages(
                                     context = context,
-                                    imageUrls = imgUrls,
+                                    imageItems = imgItems,
                                     customPdfName = pdfTitle
                                 ) { pct, pMsg ->
                                     progress = pct
@@ -910,7 +910,7 @@ fun MediaVaultScreen(
     var isDownloading by remember { mutableStateOf(false) }
     var isScanningImages by remember { mutableStateOf(false) }
     var progressValue by remember { mutableFloatStateOf(0f) }
-    var statusMessage by remember { mutableStateOf("v1.7.2：縮圖與原圖帶登入 Cookie・內置登入與短網址還原・單一 PDF 合併") }
+    var statusMessage by remember { mutableStateOf("v1.7.4：PDF 來源網頁 Referer 防盜鏈下載・WebView JS 抓輪播・單一 PDF 合併") }
     var historyList by remember { mutableStateOf(HistoryRepository.loadHistory(context)) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedPlatformFilter by remember { mutableStateOf("全部") }
@@ -1701,7 +1701,7 @@ fun MediaVaultScreen(
                                         isScanningImages = true
                                         statusMessage = "🔍 正在掃描網頁圖片縮圖..."
                                         scope.launch {
-                                            val scanRes = DownloadEngine.scanImagesFromWebPage(context, urlInput)
+                                            val scanRes = DownloadEngine.scanImagesFromWebPage(context, urlInput) { msg -> statusMessage = msg }
                                             isScanningImages = false
                                             scanRes.onSuccess { list ->
                                                 scannedImageList = list
@@ -1870,9 +1870,11 @@ fun MediaVaultScreen(
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
-                                text = "v1.7.2",
+                                text = "v1.7.4",
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                         }
@@ -1883,9 +1885,12 @@ fun MediaVaultScreen(
                         Icon(Icons.Default.Settings, contentDescription = "進階設定")
                     }
                     IconButton(onClick = {
+                        Toast.makeText(context, "正在檢查並更新解析引擎...", Toast.LENGTH_SHORT).show()
                         scope.launch {
                             statusMessage = "正在更新最新解析引擎..."
-                            statusMessage = DownloadEngine.updateEngine(context)
+                            val resMsg = DownloadEngine.updateEngine(context)
+                            statusMessage = resMsg
+                            Toast.makeText(context, resMsg, Toast.LENGTH_SHORT).show()
                         }
                     }) {
                         Icon(Icons.Default.SystemUpdateAlt, contentDescription = "更新解析引擎")
